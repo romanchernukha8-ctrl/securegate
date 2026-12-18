@@ -5,7 +5,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db import pool
-from app.security import hash_password
+from app.security import hash_password, verify_password
 
 
 @asynccontextmanager
@@ -17,10 +17,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="SecureGate", lifespan=lifespan)
 
+DUMMY_HASH = hash_password("dummy-password-for-timing")
+LOGIN_ERROR = "Invalid email or password"
+
 
 class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
 
 
 @app.get("/health")
@@ -41,3 +49,23 @@ def register(data: RegisterIn):
     except psycopg.errors.UniqueViolation:
         raise HTTPException(status_code=409, detail="Email already registered")
     return {"status": "registered"}
+
+
+@app.post("/login")
+def login(data: LoginIn):
+    email = data.email.strip().lower()
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT id, password_hash FROM users WHERE email = %s",
+            (email,),
+        ).fetchone()
+
+    if row is None:
+        verify_password(DUMMY_HASH, data.password)  # выравниваем время ответа
+        raise HTTPException(status_code=401, detail=LOGIN_ERROR)
+
+    user_id, password_hash = row
+    if not verify_password(password_hash, data.password):
+        raise HTTPException(status_code=401, detail=LOGIN_ERROR)
+
+    return {"status": "ok"}
