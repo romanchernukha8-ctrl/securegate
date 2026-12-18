@@ -41,3 +41,19 @@ _rate_script = r.register_script(_LUA_RATE)
 def check_rate_limit(key: str, limit: int = 60, window: int = 60) -> tuple[bool, int]:
     count, ttl = _rate_script(keys=[key], args=[window])
     return count <= limit, ttl
+
+
+# Возврат одной попытки при успешном входе.
+# Только если ключ существует: иначе DECR создал бы ключ без TTL.
+_LUA_REFUND = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return redis.call('DECR', KEYS[1])
+end
+return 0
+"""
+
+_refund_script = r.register_script(_LUA_REFUND)
+
+
+def refund_attempt(counter_key: str) -> None:
+    _refund_script(keys=[counter_key])

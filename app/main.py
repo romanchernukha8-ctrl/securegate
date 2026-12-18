@@ -7,7 +7,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db import pool
-from app.limiter import check_rate_limit, register_attempt
+from app.limiter import check_rate_limit, refund_attempt, register_attempt
 from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
 
@@ -71,6 +71,14 @@ def register(data: RegisterIn):
     return {"status": "registered"}
 
 
+def too_many(lock_key: str) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail="Too many login attempts. Try again later.",
+        headers={"Retry-After": str(max(r.ttl(lock_key), 1))},
+    )
+
+
 @app.post("/login")
 def login(data: LoginIn, request: Request):
     email = data.email.strip().lower()
@@ -78,15 +86,16 @@ def login(data: LoginIn, request: Request):
     iph = ip_hash(request.client.host)
     fail_key = f"auth:fail:{uh}:{iph}"
     lock_key = f"security:lock:{uh}:{iph}"
+    ip_fail_key = f"auth:fail:ip:{iph}"
+    ip_lock_key = f"security:lock:ip:{iph}"
 
-    # 1. Атомарно: проверка блокировки + учёт попытки
+    # 1a. Лимит по IP для всех аккаунтов (password spraying)
+    if register_attempt(ip_fail_key, ip_lock_key, limit=20) == -1:
+        raise too_many(ip_lock_key)
+
+    # 1b. Лимит для пары аккаунт + IP (brute-force)
     if register_attempt(fail_key, lock_key) == -1:
-        retry_after = max(r.ttl(lock_key), 1)
-        raise HTTPException(
-            status_code=429,
-            detail="Too many login attempts. Try again later.",
-            headers={"Retry-After": str(retry_after)},
-        )
+        raise too_many(lock_key)
 
     # 2. Проверка пароля
     with pool.connection() as conn:
@@ -103,6 +112,7 @@ def login(data: LoginIn, request: Request):
     if not verify_password(password_hash, data.password):
         raise HTTPException(status_code=401, detail=LOGIN_ERROR)
 
-    # 3. Успешный вход: обнуляем счётчик неудач
+    # 3. Успех: счётчик аккаунта обнуляем, IP-счётчику возвращаем одну попытку
     r.delete(fail_key)
+    refund_attempt(ip_fail_key)
     return {"status": "ok"}
