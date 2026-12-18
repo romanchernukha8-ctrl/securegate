@@ -23,3 +23,21 @@ _attempt_script = r.register_script(_LUA_ATTEMPT)
 def register_attempt(counter_key: str, lock_key: str,
                      limit: int = 5, window: int = 300, lock_ttl: int = 600) -> int:
     return _attempt_script(keys=[counter_key, lock_key], args=[limit, window, lock_ttl])
+
+
+# Общий лимит запросов: INCR + TTL атомарно.
+# Защита от вечного ключа: если TTL почему-то потерян, ставим его заново.
+_LUA_RATE = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 or redis.call('TTL', KEYS[1]) == -1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return {count, redis.call('TTL', KEYS[1])}
+"""
+
+_rate_script = r.register_script(_LUA_RATE)
+
+
+def check_rate_limit(key: str, limit: int = 60, window: int = 60) -> tuple[bool, int]:
+    count, ttl = _rate_script(keys=[key], args=[window])
+    return count <= limit, ttl

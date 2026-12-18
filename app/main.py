@@ -2,10 +2,12 @@ from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db import pool
-from app.limiter import register_attempt
+from app.limiter import check_rate_limit, register_attempt
 from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
 
@@ -21,6 +23,22 @@ app = FastAPI(title="SecureGate", lifespan=lifespan)
 
 DUMMY_HASH = hash_password("dummy-password-for-timing")
 LOGIN_ERROR = "Invalid email or password"
+RATE_LIMIT_EXEMPT = {"/health"}
+
+
+@app.middleware("http")
+async def ip_rate_limit(request: Request, call_next):
+    if request.url.path in RATE_LIMIT_EXEMPT:
+        return await call_next(request)
+    key = f"ratelimit:ip:{ip_hash(request.client.host)}"
+    allowed, ttl = await run_in_threadpool(check_rate_limit, key)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many requests"},
+            headers={"Retry-After": str(max(ttl, 1))},
+        )
+    return await call_next(request)
 
 
 class RegisterIn(BaseModel):
