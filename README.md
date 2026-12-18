@@ -10,12 +10,25 @@ Built with FastAPI, Redis, PostgreSQL, nginx, Docker Compose, Prometheus and Gra
 - [x] User registration with Argon2id password hashing
 - [x] Login with uniform error messages (no user enumeration) and timing protection
 - [x] PostgreSQL schema for users and security events
-- [ ] Atomic rate limiting and account lockout in Redis (Lua)
+- [x] Atomic login limiter in Redis (Lua): 5 failed attempts per account + IP → 10 min lockout, `429` + `Retry-After`
+- [x] Password spraying protection: 20 failed attempts per IP across all accounts → IP lockout
+- [x] Global rate limit: 60 requests/min per IP (middleware)
 - [ ] Sessions stored in Redis with logout and revocation
 - [ ] Docker Compose with isolated internal network
 - [ ] Prometheus metrics, Grafana dashboard and alerting
 - [ ] Attack and failure scenario tests
 - [ ] CI/CD pipeline
+
+## Proof: race condition vs. atomic Lua limiter
+
+20 parallel login attempts against a limit of 5:
+
+| Limiter | Parallel attempts | Allowed through |
+|---|---|---|
+| Naive `GET → check → INCR` | 20 | **20** ❌ |
+| Atomic Lua script | 20 | **5** ✅ |
+
+Reproduce: `python3 -m scripts.race_demo` and `python3 -m scripts.race_demo_lua`
 
 ## Documentation
 
@@ -27,9 +40,11 @@ Built with FastAPI, Redis, PostgreSQL, nginx, Docker Compose, Prometheus and Gra
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # set your own passwords
+cp .env.example .env   # set your own passwords and secrets
 docker run -d --name securegate-pg --env-file .env \
   -p 127.0.0.1:5432:5432 postgres:17-alpine
+docker run -d --name securegate-redis \
+  -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --appendonly yes
 docker exec -i securegate-pg psql -U securegate -d securegate < db/init.sql
 uvicorn app.main:app --reload --env-file .env
 ```
