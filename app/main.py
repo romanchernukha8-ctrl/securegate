@@ -1,10 +1,12 @@
 from contextlib import asynccontextmanager
 
 import psycopg
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db import pool
+from app.limiter import register_attempt
+from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
 
 
@@ -52,8 +54,23 @@ def register(data: RegisterIn):
 
 
 @app.post("/login")
-def login(data: LoginIn):
+def login(data: LoginIn, request: Request):
     email = data.email.strip().lower()
+    uh = user_hash(email)
+    iph = ip_hash(request.client.host)
+    fail_key = f"auth:fail:{uh}:{iph}"
+    lock_key = f"security:lock:{uh}:{iph}"
+
+    # 1. Атомарно: проверка блокировки + учёт попытки
+    if register_attempt(fail_key, lock_key) == -1:
+        retry_after = max(r.ttl(lock_key), 1)
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # 2. Проверка пароля
     with pool.connection() as conn:
         row = conn.execute(
             "SELECT id, password_hash FROM users WHERE email = %s",
@@ -68,4 +85,6 @@ def login(data: LoginIn):
     if not verify_password(password_hash, data.password):
         raise HTTPException(status_code=401, detail=LOGIN_ERROR)
 
+    # 3. Успешный вход: обнуляем счётчик неудач
+    r.delete(fail_key)
     return {"status": "ok"}
