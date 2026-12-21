@@ -1,5 +1,6 @@
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 import psycopg
@@ -11,6 +12,7 @@ from pydantic import BaseModel, EmailStr, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.db import pool
+from app.logging_setup import log, request_id_var, setup_logging
 from app.limiter import check_rate_limit, refund_attempt, register_attempt
 from app.metrics import (AUTH_ATTEMPTS, AUTH_BLOCKED, AUTH_FAILURES,
                          DEPENDENCY_UP, HTTP_DURATION, HTTP_REQUESTS,
@@ -28,6 +30,7 @@ async def lifespan(app: FastAPI):
     pool.close()
 
 
+setup_logging()
 app = FastAPI(title="SecureGate", lifespan=lifespan)
 
 DUMMY_HASH = hash_password("dummy-password-for-timing")
@@ -69,6 +72,25 @@ async def prometheus_metrics(request: Request, call_next):
     path = route.path if route else "unmatched"  # шаблон пути, а не сырой URL
     HTTP_REQUESTS.labels(request.method, path, str(response.status_code)).inc()
     HTTP_DURATION.labels(request.method, path).observe(time.perf_counter() - start)
+    return response
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    # Добавлен последним -> выполняется самым первым
+    rid = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request_id_var.set(rid)
+    start = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = rid
+    if request.url.path not in {"/health", "/metrics"}:  # не засоряем лог проверками
+        log.info("http_request", extra={"fields": {
+            "event": "http_request",
+            "method": request.method,
+            "path": request.url.path,
+            "status": response.status_code,
+            "duration_ms": round((time.perf_counter() - start) * 1000, 1),
+        }})
     return response
 
 
