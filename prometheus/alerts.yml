@@ -1,0 +1,18 @@
+groups:
+  - name: securegate
+    rules:
+      - alert: LoginFailureSpike
+        expr: sum(increase(auth_failures_total[1m])) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in failed logins"
+          description: "{{ $value }} failed logins in the last minute: possible brute-force attack"
+
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "SecureGate API is down"
