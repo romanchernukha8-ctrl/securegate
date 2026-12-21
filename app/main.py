@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 import uuid
@@ -12,6 +13,7 @@ from pydantic import BaseModel, EmailStr, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.db import pool
+from app.events import security_event
 from app.logging_setup import log, request_id_var, setup_logging
 from app.limiter import check_rate_limit, refund_attempt, register_attempt
 from app.metrics import (AUTH_ATTEMPTS, AUTH_BLOCKED, AUTH_FAILURES,
@@ -145,10 +147,12 @@ def register(data: RegisterIn):
             )
     except psycopg.errors.UniqueViolation:
         raise HTTPException(status_code=409, detail="Email already registered")
+    security_event("register", "success", user_h=user_hash(email))
     return {"status": "registered"}
 
 
-def too_many(lock_key: str, scope: str) -> HTTPException:
+def too_many(lock_key: str, scope: str, uh: str, iph: str) -> HTTPException:
+    security_event("login_blocked", scope, user_h=uh, ip_h=iph, level=logging.WARNING)
     AUTH_ATTEMPTS.labels(result="blocked").inc()
     AUTH_BLOCKED.labels(scope=scope).inc()
     return HTTPException(
@@ -158,7 +162,8 @@ def too_many(lock_key: str, scope: str) -> HTTPException:
     )
 
 
-def login_failed() -> HTTPException:
+def login_failed(uh: str, iph: str) -> HTTPException:
+    security_event("login_failure", "failure", user_h=uh, ip_h=iph, level=logging.WARNING)
     AUTH_ATTEMPTS.labels(result="failure").inc()
     AUTH_FAILURES.inc()
     return HTTPException(status_code=401, detail=LOGIN_ERROR)
@@ -176,11 +181,11 @@ def login(data: LoginIn, request: Request):
 
     # 1a. Лимит по IP для всех аккаунтов (password spraying)
     if register_attempt(ip_fail_key, ip_lock_key, limit=20) == -1:
-        raise too_many(ip_lock_key, "ip")
+        raise too_many(ip_lock_key, "ip", uh, iph)
 
     # 1b. Лимит для пары аккаунт + IP (brute-force)
     if register_attempt(fail_key, lock_key) == -1:
-        raise too_many(lock_key, "account")
+        raise too_many(lock_key, "account", uh, iph)
 
     # 2. Проверка пароля
     with pool.connection() as conn:
@@ -191,16 +196,17 @@ def login(data: LoginIn, request: Request):
 
     if row is None:
         verify_password(DUMMY_HASH, data.password)  # выравниваем время ответа
-        raise login_failed()
+        raise login_failed(uh, iph)
 
     user_id, password_hash = row
     if not verify_password(password_hash, data.password):
-        raise login_failed()
+        raise login_failed(uh, iph)
 
     # 3. Успех: счётчик аккаунта обнуляем, IP-счётчику возвращаем одну попытку
     r.delete(fail_key)
     refund_attempt(ip_fail_key)
     AUTH_ATTEMPTS.labels(result="success").inc()
+    security_event("login_success", "success", user_id=user_id, user_h=uh, ip_h=iph)
     token = create_session(user_id)
     return {"access_token": token, "token_type": "bearer"}
 
@@ -242,12 +248,15 @@ def me(session: tuple[str, int] = Depends(current_session)):
 
 @app.post("/logout", status_code=204)
 def logout(session: tuple[str, int] = Depends(current_session)):
-    token, _ = session
+    token, user_id = session
     delete_session(token)
+    security_event("logout", "success", user_id=user_id)
     return Response(status_code=204)
 
 
 @app.post("/logout/all")
 def logout_all(session: tuple[str, int] = Depends(current_session)):
     _, user_id = session
-    return {"revoked_sessions": delete_all_sessions(user_id)}
+    revoked = delete_all_sessions(user_id)
+    security_event("logout_all", f"revoked={revoked}", user_id=user_id)
+    return {"revoked_sessions": revoked}
