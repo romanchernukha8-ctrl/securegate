@@ -1,15 +1,19 @@
 import os
+import time
 from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, EmailStr, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.db import pool
 from app.limiter import check_rate_limit, refund_attempt, register_attempt
+from app.metrics import (AUTH_ATTEMPTS, AUTH_BLOCKED, AUTH_FAILURES,
+                         HTTP_DURATION, HTTP_REQUESTS)
 from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
 from app.sessions import (create_session, delete_all_sessions,
@@ -27,7 +31,7 @@ app = FastAPI(title="SecureGate", lifespan=lifespan)
 
 DUMMY_HASH = hash_password("dummy-password-for-timing")
 LOGIN_ERROR = "Invalid email or password"
-RATE_LIMIT_EXEMPT = {"/health"}
+RATE_LIMIT_EXEMPT = {"/health", "/metrics"}
 # Доверять X-Real-IP можно ТОЛЬКО если API доступен исключительно через nginx
 TRUST_PROXY = os.getenv("TRUST_PROXY") == "1"
 
@@ -37,6 +41,8 @@ def client_ip(request: Request) -> str:
         return request.headers["x-real-ip"]
     return request.client.host
 
+
+# ---------- Middleware ----------
 
 @app.middleware("http")
 async def ip_rate_limit(request: Request, call_next):
@@ -53,6 +59,20 @@ async def ip_rate_limit(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def prometheus_metrics(request: Request, call_next):
+    # Добавлен последним -> выполняется первым, поэтому видит и ответы 429
+    start = time.perf_counter()
+    response = await call_next(request)
+    route = request.scope.get("route")
+    path = route.path if route else "unmatched"  # шаблон пути, а не сырой URL
+    HTTP_REQUESTS.labels(request.method, path, str(response.status_code)).inc()
+    HTTP_DURATION.labels(request.method, path).observe(time.perf_counter() - start)
+    return response
+
+
+# ---------- Модели ----------
+
 class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
@@ -63,10 +83,19 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+# ---------- Служебные endpoints ----------
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
+
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+# ---------- Регистрация и вход ----------
 
 @app.post("/register", status_code=201)
 def register(data: RegisterIn):
@@ -83,12 +112,20 @@ def register(data: RegisterIn):
     return {"status": "registered"}
 
 
-def too_many(lock_key: str) -> HTTPException:
+def too_many(lock_key: str, scope: str) -> HTTPException:
+    AUTH_ATTEMPTS.labels(result="blocked").inc()
+    AUTH_BLOCKED.labels(scope=scope).inc()
     return HTTPException(
         status_code=429,
         detail="Too many login attempts. Try again later.",
         headers={"Retry-After": str(max(r.ttl(lock_key), 1))},
     )
+
+
+def login_failed() -> HTTPException:
+    AUTH_ATTEMPTS.labels(result="failure").inc()
+    AUTH_FAILURES.inc()
+    return HTTPException(status_code=401, detail=LOGIN_ERROR)
 
 
 @app.post("/login")
@@ -103,11 +140,11 @@ def login(data: LoginIn, request: Request):
 
     # 1a. Лимит по IP для всех аккаунтов (password spraying)
     if register_attempt(ip_fail_key, ip_lock_key, limit=20) == -1:
-        raise too_many(ip_lock_key)
+        raise too_many(ip_lock_key, "ip")
 
     # 1b. Лимит для пары аккаунт + IP (brute-force)
     if register_attempt(fail_key, lock_key) == -1:
-        raise too_many(lock_key)
+        raise too_many(lock_key, "account")
 
     # 2. Проверка пароля
     with pool.connection() as conn:
@@ -118,18 +155,21 @@ def login(data: LoginIn, request: Request):
 
     if row is None:
         verify_password(DUMMY_HASH, data.password)  # выравниваем время ответа
-        raise HTTPException(status_code=401, detail=LOGIN_ERROR)
+        raise login_failed()
 
     user_id, password_hash = row
     if not verify_password(password_hash, data.password):
-        raise HTTPException(status_code=401, detail=LOGIN_ERROR)
+        raise login_failed()
 
     # 3. Успех: счётчик аккаунта обнуляем, IP-счётчику возвращаем одну попытку
     r.delete(fail_key)
     refund_attempt(ip_fail_key)
+    AUTH_ATTEMPTS.labels(result="success").inc()
     token = create_session(user_id)
     return {"access_token": token, "token_type": "bearer"}
 
+
+# ---------- Сессии ----------
 
 bearer = HTTPBearer(auto_error=False)
 UNAUTHORIZED = HTTPException(
