@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 
 import psycopg
@@ -27,13 +28,21 @@ app = FastAPI(title="SecureGate", lifespan=lifespan)
 DUMMY_HASH = hash_password("dummy-password-for-timing")
 LOGIN_ERROR = "Invalid email or password"
 RATE_LIMIT_EXEMPT = {"/health"}
+# Доверять X-Real-IP можно ТОЛЬКО если API доступен исключительно через nginx
+TRUST_PROXY = os.getenv("TRUST_PROXY") == "1"
+
+
+def client_ip(request: Request) -> str:
+    if TRUST_PROXY and "x-real-ip" in request.headers:
+        return request.headers["x-real-ip"]
+    return request.client.host
 
 
 @app.middleware("http")
 async def ip_rate_limit(request: Request, call_next):
     if request.url.path in RATE_LIMIT_EXEMPT:
         return await call_next(request)
-    key = f"ratelimit:ip:{ip_hash(request.client.host)}"
+    key = f"ratelimit:ip:{ip_hash(client_ip(request))}"
     allowed, ttl = await run_in_threadpool(check_rate_limit, key)
     if not allowed:
         return JSONResponse(
@@ -86,7 +95,7 @@ def too_many(lock_key: str) -> HTTPException:
 def login(data: LoginIn, request: Request):
     email = data.email.strip().lower()
     uh = user_hash(email)
-    iph = ip_hash(request.client.host)
+    iph = ip_hash(client_ip(request))
     fail_key = f"auth:fail:{uh}:{iph}"
     lock_key = f"security:lock:{uh}:{iph}"
     ip_fail_key = f"auth:fail:ip:{iph}"
