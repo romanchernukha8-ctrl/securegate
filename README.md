@@ -13,7 +13,8 @@ Built with FastAPI, Redis, PostgreSQL, nginx, Docker Compose, Prometheus and Gra
 - [x] Atomic login limiter in Redis (Lua): 5 failed attempts per account + IP → 10 min lockout, `429` + `Retry-After`
 - [x] Password spraying protection: 20 failed attempts per IP across all accounts → IP lockout
 - [x] Global rate limit: 60 requests/min per IP (middleware)
-- [ ] Sessions stored in Redis with logout and revocation
+- [x] Sessions in Redis: random token, only its SHA-256 hash stored, 24 h TTL
+- [x] `/me`, `/logout` (instant revocation) and `/logout/all` (sign out from all devices)
 - [ ] Docker Compose with isolated internal network
 - [ ] Prometheus metrics, Grafana dashboard and alerting
 - [ ] Attack and failure scenario tests
