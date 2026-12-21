@@ -10,6 +10,7 @@ from app.db import pool
 from app.limiter import check_rate_limit, refund_attempt, register_attempt
 from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
+from app.sessions import create_session
 
 
 @asynccontextmanager
@@ -115,4 +116,5 @@ def login(data: LoginIn, request: Request):
     # 3. Успех: счётчик аккаунта обнуляем, IP-счётчику возвращаем одну попытку
     r.delete(fail_key)
     refund_attempt(ip_fail_key)
-    return {"status": "ok"}
+    token = create_session(user_id)
+    return {"access_token": token, "token_type": "bearer"}
