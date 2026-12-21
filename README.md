@@ -18,7 +18,9 @@ Built with FastAPI, Redis, PostgreSQL, nginx, Docker Compose, Prometheus and Gra
 - [x] Docker Compose: internal `backend` network, PostgreSQL and Redis not exposed to the host
 - [x] Healthchecks, resource limits, non-root containers, `depends_on: service_healthy`
 - [x] nginx as the single entry point: 16 KB body limit (`413`), edge rate limit, spoofed `X-Forwarded-For` overwritten
-- [ ] Prometheus metrics, Grafana dashboard and alerting
+- [x] Prometheus metrics (`/metrics` hidden behind nginx), alert `LoginFailureSpike`
+- [x] Grafana dashboard as code: service status, logins, lockouts, 4xx/5xx, latency p95
+- [x] JSON logs with request ID, security events stored in PostgreSQL (hashes only, no emails or IPs)
 - [ ] Attack and failure scenario tests
 - [ ] CI/CD pipeline
 
@@ -32,6 +34,14 @@ Built with FastAPI, Redis, PostgreSQL, nginx, Docker Compose, Prometheus and Gra
 | Atomic Lua script | 20 | **5** ✅ |
 
 Reproduce: `python3 -m scripts.race_demo` and `python3 -m scripts.race_demo_lua`
+
+## Monitoring
+
+![Grafana dashboard](docs/screenshots/grafana-dashboard.png)
+
+Brute-force spike detected by Prometheus:
+
+![Prometheus alert firing](docs/screenshots/prometheus-alert-firing.png)
 
 ## Documentation
 
