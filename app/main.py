@@ -1,7 +1,8 @@
 from contextlib import asynccontextmanager
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
@@ -10,7 +11,8 @@ from app.db import pool
 from app.limiter import check_rate_limit, refund_attempt, register_attempt
 from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
-from app.sessions import create_session
+from app.sessions import (create_session, delete_all_sessions,
+                          delete_session, get_session_user)
 
 
 @asynccontextmanager
@@ -118,3 +120,49 @@ def login(data: LoginIn, request: Request):
     refund_attempt(ip_fail_key)
     token = create_session(user_id)
     return {"access_token": token, "token_type": "bearer"}
+
+
+bearer = HTTPBearer(auto_error=False)
+UNAUTHORIZED = HTTPException(
+    status_code=401,
+    detail="Not authenticated",
+    headers={"WWW-Authenticate": "Bearer"},
+)
+
+
+def current_session(
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> tuple[str, int]:
+    """Охранник: пропускает только с действующим токеном."""
+    if creds is None:
+        raise UNAUTHORIZED
+    user_id = get_session_user(creds.credentials)
+    if user_id is None:
+        raise UNAUTHORIZED
+    return creds.credentials, user_id
+
+
+@app.get("/me")
+def me(session: tuple[str, int] = Depends(current_session)):
+    _, user_id = session
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT id, email, created_at FROM users WHERE id = %s",
+            (user_id,),
+        ).fetchone()
+    if row is None:
+        raise UNAUTHORIZED
+    return {"id": row[0], "email": row[1], "created_at": row[2].isoformat()}
+
+
+@app.post("/logout", status_code=204)
+def logout(session: tuple[str, int] = Depends(current_session)):
+    token, _ = session
+    delete_session(token)
+    return Response(status_code=204)
+
+
+@app.post("/logout/all")
+def logout_all(session: tuple[str, int] = Depends(current_session)):
+    _, user_id = session
+    return {"revoked_sessions": delete_all_sessions(user_id)}
