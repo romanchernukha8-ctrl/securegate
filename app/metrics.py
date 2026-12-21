@@ -6,3 +6,6 @@ AUTH_BLOCKED = Counter("auth_blocked_total", "Logins rejected by lockout", ["sco
 HTTP_REQUESTS = Counter("http_requests_total", "HTTP requests", ["method", "path", "status"])
 HTTP_DURATION = Histogram("http_request_duration_seconds", "HTTP request latency", ["method", "path"])
 REDIS_ERRORS = Counter("redis_errors_total", "Redis errors")
+from prometheus_client import Gauge  # noqa: E402
+
+DEPENDENCY_UP = Gauge("dependency_up", "Dependency health: 1 = up, 0 = down", ["name"])

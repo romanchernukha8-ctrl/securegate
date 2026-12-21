@@ -13,7 +13,8 @@ from starlette.concurrency import run_in_threadpool
 from app.db import pool
 from app.limiter import check_rate_limit, refund_attempt, register_attempt
 from app.metrics import (AUTH_ATTEMPTS, AUTH_BLOCKED, AUTH_FAILURES,
-                         HTTP_DURATION, HTTP_REQUESTS)
+                         DEPENDENCY_UP, HTTP_DURATION, HTTP_REQUESTS,
+                         REDIS_ERRORS)
 from app.redis_client import ip_hash, r, user_hash
 from app.security import hash_password, verify_password
 from app.sessions import (create_session, delete_all_sessions,
@@ -92,6 +93,19 @@ def health():
 
 @app.get("/metrics")
 def metrics():
+    # Перед отдачей метрик проверяем зависимости
+    try:
+        with pool.connection(timeout=2) as conn:
+            conn.execute("SELECT 1")
+        DEPENDENCY_UP.labels(name="postgres").set(1)
+    except Exception:
+        DEPENDENCY_UP.labels(name="postgres").set(0)
+    try:
+        r.ping()
+        DEPENDENCY_UP.labels(name="redis").set(1)
+    except Exception:
+        DEPENDENCY_UP.labels(name="redis").set(0)
+        REDIS_ERRORS.inc()
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
